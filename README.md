@@ -7,6 +7,26 @@ Winnowmap is a long-read mapping algorithm optimized for mapping ONT and PacBio 
 
 - We noticed that the highest scoring alignment doesn't necessarily correspond to correct placement of reads in repetitive regions of [T2T human chromosomes](https://github.com/nanopore-wgs-consortium/CHM13). In the presence of a non-reference allele within a repeat, a read sampled from that region could be mapped to an incorrect repeat copy because the standard pairwise sequence alignment scoring system penalizes true variants. This is also sometimes referred to as allelic bias. To address this bias, we introduced and implemented an idea of using **minimal confidently alignable substrings** (>=v2.0). These are minimal-length substrings in a read that align end-to-end to a reference with [mapping quality score](https://genome.sph.umich.edu/wiki/Mapping_Quality_Scores) above a user-specified threshold. This approach treats each read mapping as a collection of confident sub-alignments, which is more tolerant of structural variation and more sensitive to paralog-specific variants (PSVs). Our [most recent paper](https://doi.org/10.1101/2020.11.01.363887) desribes this concept and benchmarking results.    
 
+## Saved indexes
+
+This is a fork of [marbl/Winnowmap](https://github.com/marbl/Winnowmap) 2.03 that can save the index of a target and load it in later runs. In the original, a run with a saved index stops with a segmentation fault ([issue 29](https://github.com/marbl/Winnowmap/issues/29)), because the file lacks the list of high frequency k-mers, which is also needed to pick the minimizers of the queries.
+
+  ```sh
+	winnowmap -x asm5 -W repetitive_k19.txt -I 100G -t 8 -d asm1.wmi asm1.fa   # once
+	winnowmap -ax asm5 -t 8 asm1.wmi asm2.fa > output.sam                      # as often as needed
+  ```
+
+* The alignments are the same as with the sequences as the target.
+* `-I` belongs to the first command. The default of 4G splits larger genomes into several parts, which changes the alignments, as it does without a saved index.
+* The k-mer list is part of the index. `-W` can be left out in later runs. If it is given, it has to be the same list.
+* The index depends on `-k`, `-w`, `-H`, `-W` and `-I`, not on the preset itself. `map-ont` and `map-pb` have the same `-k` and `-w`, so they can share an index.
+* Use the same preset, or the same `-k`, `-w` and `-H`, in both commands. Winnowmap stops with an error if they differ, and if the file is incomplete or was written by minimap2 or by an older winnowmap.
+* The file takes about 1.1 bytes per base of the target.
+
+One more change: 2.03 uses an uninitialized number as the length of repetitive seeds (tag `rl:i`) for sequences of 10 kb or more that are covered completely by confident alignments of their parts. The tag, and for a few sequences the mapping quality, then differ from run to run. Here the number is 0.
+
+`test/saved_index.sh` checks all of this on simulated sequences. `test/compare_index.c` compares a saved index with a freshly built one, down to the positions of every minimizer.
+
 ## Compile
 
 Clone source code from master branch or download the [latest release](https://github.com/marbl/Winnowmap/releases/latest).
