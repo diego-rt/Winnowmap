@@ -8,7 +8,7 @@
 #include "ketopt.h"
 #include <thread>
 
-#define MM_VERSION "2.03"
+#define MM_VERSION "2.03-idx1"
 
 #ifdef __linux__
 #include <sys/resource.h>
@@ -301,7 +301,7 @@ int main(int argc, char *argv[])
 		fprintf(fp_help, "    -w INT       minimizer window size [%d]\n", ipt.w);
 		fprintf(fp_help, "    -W FILE      input file containing list of high freq. k-mers []\n");
 		fprintf(fp_help, "    -I NUM       split index for every ~NUM input bases [4G]\n");
-		fprintf(fp_help, "    -d FILE      dump index to FILE []\n");
+		fprintf(fp_help, "    -d FILE      save the index to FILE; give FILE instead of <target.fa> in later runs []\n");
 		fprintf(fp_help, "  Mapping:\n");
 		fprintf(fp_help, "    -f FLOAT     filter out top FLOAT (<1) fraction of repetitive minimizers [0.0]\n");
 		fprintf(fp_help, "    -g NUM       stop chain enlongation if there are no minimizers in INT-bp [%d]\n", opt.max_gap);

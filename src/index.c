@@ -20,6 +20,10 @@
 #include <iostream>
 #include <sstream>
 #include <limits>
+#include <vector>
+#include <errno.h>
+#include <stdarg.h>
+#include <sys/stat.h>
 
 #define idx_hash(a) ((a)>>1)
 #define idx_eq(a, b) ((a)>>1 == (b)>>1)
@@ -36,6 +40,19 @@ typedef struct mm_idx_bucket_s {
 	uint64_t *p; // position array for minimizers appearing >1 times
 	void *h;     // hash table indexing _p_ and minimizers appearing once
 } mm_idx_bucket_t;
+
+// expose the bit table of the bloom filter
+class down_filter_t : public bloom_filter
+{
+public:
+	down_filter_t(const bloom_parameters &p) : bloom_filter(p) {}
+	unsigned char *bits() { return bit_table_.data(); }
+	uint64_t n_bytes() const { return bit_table_.size(); }
+	uint64_t n_bits() const { return table_size_; }
+	uint64_t seed() const { return random_seed_; }
+	uint64_t n_hash() const { return salt_.size(); }
+	void set_count(uint64_t n) { inserted_element_count_ = n; }
+};
 
 typedef struct {
 	int32_t st, en, max; // max is not used for now
@@ -375,18 +392,27 @@ uint64_t encodeKmer(const std::string &str)
 	return kmer[0] < kmer[1]? kmer[0] : kmer[1];
 }
 
-mm_idx_t *mm_idx_gen(mm_bseq_file_t *fp, int w, int k, int b, int flag, int mini_batch_size, int n_threads, uint64_t batch_size, const char *kmer_freq_filename)
+// the parameters of the bloom filter depend only on the number of k-mers
+static bloom_parameters down_filter_parameters(uint64_t cnt)
 {
-	pipeline_t pl;
-	if (fp == 0 || mm_bseq_eof(fp)) return 0;
-	memset(&pl, 0, sizeof(pipeline_t));
-	pl.mini_batch_size = (uint64_t)mini_batch_size < batch_size? mini_batch_size : batch_size;
-	pl.batch_size = batch_size;
-	pl.fp = fp;
-	pl.mi = mm_idx_init(w, k, b, flag);
+	bloom_parameters parameters;
+	parameters.projected_element_count = std::max(cnt, (uint64_t)1000);
+	parameters.false_positive_probability = 0.001; 
+	parameters.maximum_number_of_hashes = 2;
 
-	//Read kmer frequency file
-	/*------------------------*/
+	if (!parameters)
+	{
+		std::cout << "Error - Invalid set of bloom filter parameters!" << std::endl;
+		exit(1);
+	}
+
+	parameters.compute_optimal_parameters();
+	return parameters;
+}
+
+// read the list of k-mers to down-weight (-W) into a bloom filter
+static down_filter_t *read_down_kmers(const char *kmer_freq_filename, int k)
+{
 	std::ifstream idt (kmer_freq_filename);
 
 	fprintf(stderr, "[M::%s::%.3f*%.2f] reading downweighted kmers\n", __func__, realtime() - mm_realtime0, cputime() / (realtime() - mm_realtime0));
@@ -408,34 +434,34 @@ mm_idx_t *mm_idx_gen(mm_bseq_file_t *fp, int w, int k, int b, int flag, int mini
 	}
 
 	//set up bloom filter
-	bloom_parameters parameters;
-	parameters.projected_element_count = std::max(cnt, (uint64_t)1000);
-	parameters.false_positive_probability = 0.001; 
-	parameters.maximum_number_of_hashes = 2;
-
-	if (!parameters)
-	{
-		std::cout << "Error - Invalid set of bloom filter parameters!" << std::endl;
-		exit(1);
-	}
-
-	parameters.compute_optimal_parameters();
-	pl.mi->downFilter = new bloom_filter(parameters);
-
+	bloom_parameters parameters = down_filter_parameters(cnt);
+	down_filter_t *downFilter = new down_filter_t(parameters);
 
 	//read the file again
 	idt.clear();
 	idt.seekg(0);
 	while(idt >> kmer >> freq)
 	{
-		pl.mi->downFilter->insert(encodeKmer(kmer));
+		downFilter->insert(encodeKmer(kmer));
 	}
 
-	assert(cnt == pl.mi->downFilter->element_count());
+	assert(cnt == downFilter->element_count());
 
 	fprintf(stderr, "[M::%s::%.3f*%.2f] collected downweighted kmers, no. of kmers read=%" PRIu64"\n", __func__, realtime() - mm_realtime0, cputime() / (realtime() - mm_realtime0), cnt);
 	fprintf(stderr, "[M::%s::%.3f*%.2f] saved the kmers in a bloom filter: hash functions=%u and size=%llu \n", __func__, realtime() - mm_realtime0, cputime() / (realtime() - mm_realtime0), parameters.optimal_parameters.number_of_hashes, parameters.optimal_parameters.table_size);
-	/*------------------------*/
+	return downFilter;
+}
+
+mm_idx_t *mm_idx_gen(mm_bseq_file_t *fp, int w, int k, int b, int flag, int mini_batch_size, int n_threads, uint64_t batch_size, const char *kmer_freq_filename)
+{
+	pipeline_t pl;
+	if (fp == 0 || mm_bseq_eof(fp)) return 0;
+	memset(&pl, 0, sizeof(pipeline_t));
+	pl.mini_batch_size = (uint64_t)mini_batch_size < batch_size? mini_batch_size : batch_size;
+	pl.batch_size = batch_size;
+	pl.fp = fp;
+	pl.mi = mm_idx_init(w, k, b, flag);
+	pl.mi->downFilter = read_down_kmers(kmer_freq_filename, k);
 
 	kt_pipeline(n_threads < 3? n_threads : 3, worker_pipeline, &pl, 3);
 	if (mm_verbose >= 3)
@@ -512,98 +538,295 @@ mm_idx_t *mm_idx_str(int w, int k, int is_hpc, int bucket_bits, int n, const cha
  * index I/O *
  *************/
 
-void mm_idx_dump(FILE *fp, const mm_idx_t *mi)
-{
-	uint64_t sum_len = 0;
-	uint32_t x[5], i;
+/*
+ * Layout of a saved index (all integers in the byte order of the machine that wrote it):
+ *
+ *   idx_file_hdr_t
+ *   for each part:
+ *     idx_part_hdr_t
+ *     bit table of the bloom filter with the down-weighted k-mers (-W)
+ *     for each sequence: uint32_t name length, uint32_t sequence length, name (no '\0')
+ *     for each bucket:   uint32_t length of p[], uint32_t number of keys
+ *     for each bucket:   p[], then (key, value) of the hash table
+ *     4-bit packed sequences (absent with MM_I_NO_SEQ)
+ *
+ * The number of parts in the file header stays 0 until all the parts are on disk, so that
+ * an interrupted run can't leave an index that looks complete. minimap2 and winnowmap up to
+ * 2.03 use another magic: their files don't have the bloom filter, without which the
+ * minimizers of the queries can't be selected in the same way as those of the target.
+ */
+#define IDX_VERSION 1
+#define IDX_ENDIAN  0x01020304U
+#define IDX_CHUNK   (1ULL<<26) // the packed sequences are read and written in chunks of this size
 
-	x[0] = mi->w, x[1] = mi->k, x[2] = mi->b, x[3] = mi->n_seq, x[4] = mi->flag;
-	fwrite(MM_IDX_MAGIC, 1, 4, fp);
-	fwrite(x, 4, 5, fp);
-	for (i = 0; i < mi->n_seq; ++i) {
-		if (mi->seq[i].name) {
-			uint8_t l = strlen(mi->seq[i].name);
-			fwrite(&l, 1, 1, fp);
-			fwrite(mi->seq[i].name, 1, l, fp);
-		} else {
-			uint8_t l = 0;
-			fwrite(&l, 1, 1, fp);
-		}
-		fwrite(&mi->seq[i].len, 4, 1, fp);
-		sum_len += mi->seq[i].len;
-	}
-	for (i = 0; i < 1<<mi->b; ++i) {
-		mm_idx_bucket_t *b = &mi->B[i];
-		khint_t k;
-		idxhash_t *h = (idxhash_t*)b->h;
-		uint32_t size = h? h->size : 0;
-		fwrite(&b->n, 4, 1, fp);
-		fwrite(b->p, 8, b->n, fp);
-		fwrite(&size, 4, 1, fp);
-		if (size == 0) continue;
-		for (k = 0; k < kh_end(h); ++k) {
-			uint64_t x[2];
-			if (!kh_exist(h, k)) continue;
-			x[0] = kh_key(h, k), x[1] = kh_val(h, k);
-			fwrite(x, 8, 2, fp);
-		}
-	}
-	if (!(mi->flag & MM_I_NO_SEQ))
-		fwrite(mi->S, 4, (sum_len + 7) / 8, fp);
-	fflush(fp);
+typedef struct {
+	char magic[4];
+	uint32_t endian, version, n_parts;
+	uint64_t file_size;
+} idx_file_hdr_t;
+
+typedef struct {
+	int32_t b, w, k, flag;
+	uint32_t part, n_seq;
+	uint64_t part_size;    // including this header
+	uint64_t batch_size;   // -I at the time of indexing
+	uint64_t sum_len;      // sum of sequence lengths
+	uint64_t name_size;    // size of the block with names and lengths
+	uint64_t n_down;       // number of k-mers in the -W list
+	uint64_t filter_bits;  // parameters of the bloom filter, to check that this program sets it up in the same way
+	uint64_t filter_seed;
+	uint64_t filter_hash;
+} idx_part_hdr_t;
+
+typedef struct {
+	int fd;
+	const char *fn;
+	mm_idx_t *mi;
+	uint32_t (*cnt)[2];    // for each bucket, the length of p[] and the number of keys
+	uint64_t *off;         // for each bucket, the position in the file
+	uint64_t S_off, S_size;
+	std::vector<uint64_t> *buf; // for each thread
+} idx_io_t;
+
+static void idx_fatal(const char *fn, const char *fmt, ...)
+{
+	va_list ap;
+	fprintf(stderr, "[ERROR]\033[1;31m index '%s': ", fn);
+	va_start(ap, fmt);
+	vfprintf(stderr, fmt, ap);
+	va_end(ap);
+	fprintf(stderr, "\033[0m\n");
+	exit(EXIT_FAILURE);
 }
 
-mm_idx_t *mm_idx_load(FILE *fp)
+static void idx_pread(int fd, const char *fn, void *buf, uint64_t size, uint64_t off)
 {
-	char magic[4];
-	uint32_t x[5], i;
-	uint64_t sum_len = 0;
-	mm_idx_t *mi;
+	char *p = (char*)buf;
+	while (size > 0) {
+		ssize_t r = pread(fd, p, size < 1ULL<<30? size : 1ULL<<30, off);
+		if (r < 0 && errno == EINTR) continue;
+		if (r < 0) idx_fatal(fn, "failed to read: %s", strerror(errno));
+		if (r == 0) idx_fatal(fn, "unexpected end of file");
+		p += r, off += r, size -= r;
+	}
+}
 
-	if (fread(magic, 1, 4, fp) != 4) return 0;
-	if (strncmp(magic, MM_IDX_MAGIC, 4) != 0) return 0;
-	if (fread(x, 4, 5, fp) != 5) return 0;
-	mi = mm_idx_init(x[0], x[1], x[2], x[4]);
-	mi->n_seq = x[3];
-	mi->seq = (mm_idx_seq_t*)kcalloc(mi->km, mi->n_seq, sizeof(mm_idx_seq_t));
+static void idx_pwrite(int fd, const char *fn, const void *buf, uint64_t size, uint64_t off)
+{
+	const char *p = (const char*)buf;
+	while (size > 0) {
+		ssize_t r = pwrite(fd, p, size < 1ULL<<30? size : 1ULL<<30, off);
+		if (r < 0 && errno == EINTR) continue;
+		if (r <= 0) idx_fatal(fn, "failed to write: %s", r < 0? strerror(errno) : "no space left");
+		p += r, off += r, size -= r;
+	}
+}
+
+static uint64_t idx_bucket_off(idx_io_t *io, uint64_t off) // compute io->off[]; return the end of the last bucket
+{
+	int i;
+	for (i = 0; i < 1<<io->mi->b; ++i) {
+		io->off[i] = off;
+		off += io->cnt[i][0] * 8ULL + io->cnt[i][1] * 16ULL;
+	}
+	return off;
+}
+
+static void idx_io_init(idx_io_t *io, int fd, const char *fn, mm_idx_t *mi, int n_threads)
+{
+	io->fd = fd, io->fn = fn, io->mi = mi;
+	io->cnt = (uint32_t(*)[2])calloc(1ULL<<mi->b, 8);
+	io->off = (uint64_t*)calloc(1ULL<<mi->b, 8);
+	io->buf = new std::vector<uint64_t>[n_threads > 1? n_threads : 1];
+}
+
+static void idx_io_destroy(idx_io_t *io)
+{
+	free(io->cnt); free(io->off);
+	delete[] io->buf;
+}
+
+static void worker_dump_bucket(void *g, long i, int tid)
+{
+	idx_io_t *io = (idx_io_t*)g;
+	mm_idx_bucket_t *b = &io->mi->B[i];
+	idxhash_t *h = (idxhash_t*)b->h;
+	std::vector<uint64_t> &buf = io->buf[tid];
+	uint64_t n = 0;
+	khint_t k;
+	if (h == 0) return;
+	buf.resize((uint64_t)b->n + kh_size(h) * 2ULL);
+	if (b->n) memcpy(buf.data(), b->p, b->n * 8ULL);
+	for (k = 0, n = b->n; k < kh_end(h); ++k)
+		if (kh_exist(h, k))
+			buf[n++] = kh_key(h, k), buf[n++] = kh_val(h, k);
+	idx_pwrite(io->fd, io->fn, buf.data(), n * 8, io->off[i]);
+}
+
+static void worker_load_bucket(void *g, long i, int tid)
+{
+	idx_io_t *io = (idx_io_t*)g;
+	mm_idx_bucket_t *b = &io->mi->B[i];
+	idxhash_t *h;
+	std::vector<uint64_t> &buf = io->buf[tid];
+	uint64_t j, n = io->cnt[i][0], n_keys = io->cnt[i][1];
+	if (n_keys == 0) return;
+	b->n = n;
+	b->p = (uint64_t*)malloc(n * 8);
+	idx_pread(io->fd, io->fn, b->p, n * 8, io->off[i]);
+	buf.resize(n_keys * 2);
+	idx_pread(io->fd, io->fn, buf.data(), n_keys * 16, io->off[i] + n * 8);
+	b->h = h = kh_init(idx);
+	kh_resize(idx, h, n_keys);
+	for (j = 0; j < n_keys; ++j) {
+		int absent;
+		khint_t k = kh_put(idx, h, buf[j<<1], &absent);
+		if (!absent) idx_fatal(io->fn, "the file is corrupted");
+		kh_key(h, k) = buf[j<<1]; // kh_put() ignores the lowest bit, which marks singletons
+		kh_val(h, k) = buf[j<<1|1];
+	}
+}
+
+static void worker_seq(idx_io_t *io, long i, int is_write)
+{
+	uint64_t st = i * IDX_CHUNK, len = io->S_size - st < IDX_CHUNK? io->S_size - st : IDX_CHUNK;
+	char *p = (char*)io->mi->S + st;
+	if (is_write) idx_pwrite(io->fd, io->fn, p, len, io->S_off + st);
+	else idx_pread(io->fd, io->fn, p, len, io->S_off + st);
+}
+
+static void worker_dump_seq(void *g, long i, int tid) { worker_seq((idx_io_t*)g, i, 1); }
+static void worker_load_seq(void *g, long i, int tid) { worker_seq((idx_io_t*)g, i, 0); }
+
+// write one part of an index at _off_; return the end of the part
+static uint64_t mm_idx_dump(int fd, const char *fn, uint64_t off, const mm_idx_t *mi, uint32_t part, uint64_t batch_size, int n_threads)
+{
+	idx_part_hdr_t hdr;
+	idx_io_t io;
+	down_filter_t *f = (down_filter_t*)mi->downFilter;
+	std::vector<char> names;
+	uint64_t o, st = off;
+	uint32_t i;
+
+	memset(&hdr, 0, sizeof(hdr));
+	hdr.b = mi->b, hdr.w = mi->w, hdr.k = mi->k, hdr.flag = mi->flag;
+	hdr.part = part, hdr.n_seq = mi->n_seq, hdr.batch_size = batch_size;
+	hdr.n_down = f->element_count(), hdr.filter_bits = f->n_bits(), hdr.filter_seed = f->seed(), hdr.filter_hash = f->n_hash();
 	for (i = 0; i < mi->n_seq; ++i) {
-		uint8_t l;
+		uint32_t x[2];
+		x[0] = mi->seq[i].name? strlen(mi->seq[i].name) : 0, x[1] = mi->seq[i].len;
+		names.insert(names.end(), (char*)x, (char*)x + 8);
+		if (x[0]) names.insert(names.end(), mi->seq[i].name, mi->seq[i].name + x[0]);
+		hdr.sum_len += mi->seq[i].len;
+	}
+	hdr.name_size = names.size();
+
+	idx_io_init(&io, fd, fn, (mm_idx_t*)mi, n_threads);
+	for (i = 0; i < 1U<<mi->b; ++i)
+		if (mi->B[i].h)
+			io.cnt[i][0] = mi->B[i].n, io.cnt[i][1] = kh_size((idxhash_t*)mi->B[i].h);
+	off += sizeof(hdr);
+	idx_pwrite(fd, fn, f->bits(), f->n_bytes(), off);
+	off += f->n_bytes();
+	idx_pwrite(fd, fn, names.data(), names.size(), off);
+	off += names.size();
+	idx_pwrite(fd, fn, io.cnt, 8ULL<<mi->b, off);
+	off += 8ULL<<mi->b;
+	o = idx_bucket_off(&io, off);
+	kt_for(n_threads, worker_dump_bucket, &io, 1<<mi->b);
+	if (!(mi->flag & MM_I_NO_SEQ)) {
+		io.S_off = o, io.S_size = (hdr.sum_len + 7) / 8 * 4;
+		kt_for(n_threads, worker_dump_seq, &io, (io.S_size + IDX_CHUNK - 1) / IDX_CHUNK);
+		o += io.S_size;
+	}
+	hdr.part_size = o - st;
+	idx_pwrite(fd, fn, &hdr, sizeof(hdr), st);
+	idx_io_destroy(&io);
+	return o;
+}
+
+// read the part of an index at _off_ and move _off_ to the end of the part
+static mm_idx_t *mm_idx_load(int fd, const char *fn, uint64_t *off_, uint64_t file_size, uint32_t n_parts, const mm_idxopt_t *opt, int n_threads, const char *kmer_freq_filename)
+{
+	idx_part_hdr_t hdr;
+	mm_idxopt_t def;
+	idx_io_t io;
+	down_filter_t *f;
+	std::vector<char> names;
+	mm_idx_t *mi;
+	uint64_t o, off = *off_, st = off, sum_len = 0;
+	uint32_t i;
+
+	idx_pread(fd, fn, &hdr, sizeof(hdr), off);
+	if (hdr.part_size > file_size - off || hdr.b < 0 || hdr.b > 30 || hdr.name_size > hdr.part_size)
+		idx_fatal(fn, "the file is corrupted");
+	// other settings would select other minimizers from the queries, or silently replace what the user asked for
+	if (hdr.k != opt->k || hdr.w != opt->w || (hdr.flag&MM_I_HPC) != (opt->flag&MM_I_HPC))
+		idx_fatal(fn, "built with -k %d -w %d%s, but this run uses -k %d -w %d%s. Please use the same preset (-x) and the same -k, -w and -H, or build another index",
+				hdr.k, hdr.w, hdr.flag&MM_I_HPC? " -H" : "", opt->k, opt->w, opt->flag&MM_I_HPC? " -H" : "");
+	mm_idxopt_init(&def);
+	if (opt->batch_size != def.batch_size && opt->batch_size != hdr.batch_size && (n_parts > 1 || hdr.sum_len > opt->batch_size))
+		idx_fatal(fn, "built in %u part%s with -I %" PRIu64 ", but this run uses -I %" PRIu64 ". Please leave out -I, or build another index", n_parts, n_parts > 1? "s" : "", hdr.batch_size, opt->batch_size);
+	off += sizeof(hdr);
+
+	// down-weighted k-mers
+	f = new down_filter_t(down_filter_parameters(hdr.n_down));
+	if (f->n_bits() != hdr.filter_bits || f->seed() != hdr.filter_seed || f->n_hash() != hdr.filter_hash)
+		idx_fatal(fn, "the bloom filter was set up in a different way. Please build the index again with this version");
+	idx_pread(fd, fn, f->bits(), f->n_bytes(), off);
+	f->set_count(hdr.n_down);
+	off += f->n_bytes();
+	if (kmer_freq_filename) { // the list is not needed, but if there is one it must be the same
+		down_filter_t *g = read_down_kmers(kmer_freq_filename, hdr.k);
+		if (*(bloom_filter*)f != *(bloom_filter*)g)
+			idx_fatal(fn, "built with another list of k-mers (%" PRIu64 " k-mers) than '%s' (%" PRIu64 " k-mers). Please use the same list, leave out -W, or build another index",
+					hdr.n_down, kmer_freq_filename, (uint64_t)g->element_count());
+		delete g;
+	} else if (mm_verbose >= 3)
+		fprintf(stderr, "[M::%s::%.3f*%.2f] using the %" PRIu64 " downweighted kmers saved in the index\n", __func__, realtime() - mm_realtime0, cputime() / (realtime() - mm_realtime0), hdr.n_down);
+
+	// names and lengths
+	mi = mm_idx_init(hdr.w, hdr.k, hdr.b, hdr.flag);
+	mi->downFilter = f;
+	mi->n_seq = hdr.n_seq;
+	mi->seq = (mm_idx_seq_t*)kcalloc(mi->km, mi->n_seq, sizeof(mm_idx_seq_t));
+	names.resize(hdr.name_size);
+	idx_pread(fd, fn, names.data(), names.size(), off);
+	for (i = 0, o = 0; i < mi->n_seq; ++i) {
 		mm_idx_seq_t *s = &mi->seq[i];
-		fread(&l, 1, 1, fp);
-		if (l) {
-			s->name = (char*)kmalloc(mi->km, l + 1);
-			fread(s->name, 1, l, fp);
-			s->name[l] = 0;
+		uint32_t x[2];
+		if (o + 8 > names.size()) idx_fatal(fn, "the file is corrupted");
+		memcpy(x, &names[o], 8);
+		o += 8;
+		if (o + x[0] > names.size()) idx_fatal(fn, "the file is corrupted");
+		if (!(mi->flag & MM_I_NO_NAME)) {
+			s->name = (char*)kmalloc(mi->km, (size_t)x[0] + 1);
+			memcpy(s->name, names.data() + o, x[0]);
+			s->name[x[0]] = 0;
 		}
-		fread(&s->len, 4, 1, fp);
-		s->offset = sum_len;
+		o += x[0];
+		s->len = x[1], s->offset = sum_len;
 		sum_len += s->len;
 	}
-	for (i = 0; i < 1<<mi->b; ++i) {
-		mm_idx_bucket_t *b = &mi->B[i];
-		uint32_t j, size;
-		khint_t k;
-		idxhash_t *h;
-		fread(&b->n, 4, 1, fp);
-		b->p = (uint64_t*)malloc(b->n * 8);
-		fread(b->p, 8, b->n, fp);
-		fread(&size, 4, 1, fp);
-		if (size == 0) continue;
-		b->h = h = kh_init(idx);
-		kh_resize(idx, h, size);
-		for (j = 0; j < size; ++j) {
-			uint64_t x[2];
-			int absent;
-			fread(x, 8, 2, fp);
-			k = kh_put(idx, h, x[0], &absent);
-			assert(absent);
-			kh_val(h, k) = x[1];
-		}
-	}
+	if (o != names.size() || sum_len != hdr.sum_len) idx_fatal(fn, "the file is corrupted");
+	off += names.size();
+
+	// hash tables
+	idx_io_init(&io, fd, fn, mi, n_threads);
+	idx_pread(fd, fn, io.cnt, 8ULL<<mi->b, off);
+	off += 8ULL<<mi->b;
+	o = idx_bucket_off(&io, off);
+	io.S_off = o, io.S_size = mi->flag & MM_I_NO_SEQ? 0 : (sum_len + 7) / 8 * 4;
+	if (o + io.S_size != st + hdr.part_size) idx_fatal(fn, "the file is corrupted");
+	kt_for(n_threads, worker_load_bucket, &io, 1<<mi->b);
+
+	// sequences
 	if (!(mi->flag & MM_I_NO_SEQ)) {
-		mi->S = (uint32_t*)malloc((sum_len + 7) / 8 * 4);
-		fread(mi->S, 4, (sum_len + 7) / 8, fp);
+		mi->S = (uint32_t*)malloc(io.S_size);
+		kt_for(n_threads, worker_load_seq, &io, (io.S_size + IDX_CHUNK - 1) / IDX_CHUNK);
 	}
+	idx_io_destroy(&io);
+	*off_ = st + hdr.part_size;
 	return mi;
 }
 
@@ -624,8 +847,10 @@ int64_t mm_idx_is_idx(const char *fn)
 		lseek(fd, 0, SEEK_SET);
 #endif // WIN32
 		ret = read(fd, magic, 4);
-		if (ret == 4 && strncmp(magic, MM_IDX_MAGIC, 4) == 0)
+		if (ret == 4 && memcmp(magic, WM_IDX_MAGIC, 4) == 0)
 			is_idx = 1;
+		else if (ret == 4 && memcmp(magic, MM_IDX_MAGIC, 3) == 0)
+			idx_fatal(fn, "written by minimap2 or by winnowmap 2.03 or older. These files don't contain the list of k-mers (-W) that winnowmap needs. Please build the index again with -d of this version");
 	}
 	close(fd);
 	return is_idx? off_end : 0;
@@ -639,35 +864,78 @@ mm_idx_reader_t *mm_idx_reader_open(const char *fn, const mm_idxopt_t *opt, cons
 	if (is_idx < 0) return 0; // failed to open the index
 	r = (mm_idx_reader_t*)calloc(1, sizeof(mm_idx_reader_t));
 	r->is_idx = is_idx;
+	r->fn = fn, r->fn_out = fn_out;
 	if (opt) r->opt = *opt;
 	else mm_idxopt_init(&r->opt);
 	if (r->is_idx) {
-		r->fp.idx = fopen(fn, "rb");
+		idx_file_hdr_t hdr;
+		if (fn_out) idx_fatal(fn, "option -d needs the sequences, not an index");
+		if ((r->fp.idx = fopen(fn, "rb")) == 0) { free(r); return 0; }
 		r->idx_size = is_idx;
-	} else r->fp.seq = mm_bseq_open(fn);
-	if (fn_out) r->fp_out = fopen(fn_out, "wb");
+		idx_pread(fileno(r->fp.idx), fn, &hdr, sizeof(hdr), 0);
+		if (hdr.endian != IDX_ENDIAN) idx_fatal(fn, "written on a machine with another byte order");
+		if (hdr.version != IDX_VERSION) idx_fatal(fn, "has format version %u, but this program reads version %d. Please build the index again", hdr.version, IDX_VERSION);
+		if (hdr.n_parts == 0) idx_fatal(fn, "incomplete: the run that built it was interrupted or is still running");
+		if (hdr.file_size != (uint64_t)is_idx) idx_fatal(fn, "the file has %" PRId64 " bytes instead of %" PRIu64 ". Was it copied completely?", is_idx, hdr.file_size);
+		r->idx_off = sizeof(hdr), r->idx_n_parts = hdr.n_parts;
+	} else {
+		if (fn_out) {
+			struct stat a, b;
+			if (stat(fn, &a) == 0 && stat(fn_out, &b) == 0 && a.st_dev == b.st_dev && a.st_ino == b.st_ino)
+				idx_fatal(fn_out, "option -d would overwrite the input sequences");
+		}
+		r->fp.seq = mm_bseq_open(fn);
+	}
+	if (fn_out) {
+		idx_file_hdr_t hdr;
+		if ((r->fp_out = fopen(fn_out, "wb")) == 0) idx_fatal(fn_out, "failed to open for writing: %s", strerror(errno));
+		memset(&hdr, 0, sizeof(hdr));
+		memcpy(hdr.magic, WM_IDX_MAGIC, 4);
+		hdr.endian = IDX_ENDIAN, hdr.version = IDX_VERSION; // n_parts is set at the end
+		idx_pwrite(fileno(r->fp_out), fn_out, &hdr, sizeof(hdr), 0);
+		r->out_off = sizeof(hdr);
+	}
 	return r;
 }
 
 void mm_idx_reader_close(mm_idx_reader_t *r)
 {
+	if (r->fp_out) {
+		int fd = fileno(r->fp_out);
+		if (!r->is_idx && r->n_parts > 0 && mm_idx_reader_eof(r)) { // all parts have been written
+			idx_file_hdr_t hdr;
+			memset(&hdr, 0, sizeof(hdr));
+			memcpy(hdr.magic, WM_IDX_MAGIC, 4);
+			hdr.endian = IDX_ENDIAN, hdr.version = IDX_VERSION;
+			hdr.n_parts = r->n_parts, hdr.file_size = r->out_off;
+			if (fsync(fd) != 0 && errno != EINVAL) idx_fatal(r->fn_out, "failed to write: %s", strerror(errno));
+			idx_pwrite(fd, r->fn_out, &hdr, sizeof(hdr), 0);
+		}
+		if (fclose(r->fp_out) != 0) idx_fatal(r->fn_out, "failed to write: %s", strerror(errno));
+	}
 	if (r->is_idx) fclose(r->fp.idx);
 	else mm_bseq_close(r->fp.seq);
-	if (r->fp_out) fclose(r->fp_out);
 	free(r);
 }
 
 mm_idx_t *mm_idx_reader_read(mm_idx_reader_t *r, int n_threads, const char *kmer_freq_filename)
 {
 	mm_idx_t *mi;
+	if ((r->is_idx || r->fp_out) && kmer_freq_filename && access(kmer_freq_filename, R_OK) != 0) {
+		fprintf(stderr, "[ERROR]\033[1;31m failed to open the list of k-mers '%s': %s\033[0m\n", kmer_freq_filename, strerror(errno));
+		exit(EXIT_FAILURE);
+	}
 	if (r->is_idx) {
-		mi = mm_idx_load(r->fp.idx);
-		if (mi && mm_verbose >= 2 && (mi->k != r->opt.k || mi->w != r->opt.w || (mi->flag&MM_I_HPC) != (r->opt.flag&MM_I_HPC)))
-			fprintf(stderr, "[WARNING]\033[1;31m Indexing parameters (-k, -w or -H) overridden by parameters used in the prebuilt index.\033[0m\n");
+		if (mm_idx_reader_eof(r)) return 0;
+		mi = mm_idx_load(fileno(r->fp.idx), r->fn, &r->idx_off, r->idx_size, r->idx_n_parts, &r->opt, n_threads, kmer_freq_filename);
 	} else
 		mi = mm_idx_gen(r->fp.seq, r->opt.w, r->opt.k, r->opt.bucket_bits, r->opt.flag, r->opt.mini_batch_size, n_threads, r->opt.batch_size, kmer_freq_filename);
 	if (mi) {
-		if (r->fp_out) mm_idx_dump(r->fp_out, mi);
+		if (r->fp_out) {
+			r->out_off = mm_idx_dump(fileno(r->fp_out), r->fn_out, r->out_off, mi, r->n_parts, r->opt.batch_size, n_threads);
+			if (mm_verbose >= 3)
+				fprintf(stderr, "[M::%s::%.3f*%.2f] wrote part %d of the index to '%s'\n", __func__, realtime() - mm_realtime0, cputime() / (realtime() - mm_realtime0), r->n_parts + 1, r->fn_out);
+		}
 		mi->index = r->n_parts++;
 	}
 	return mi;
@@ -675,7 +943,7 @@ mm_idx_t *mm_idx_reader_read(mm_idx_reader_t *r, int n_threads, const char *kmer
 
 int mm_idx_reader_eof(const mm_idx_reader_t *r) // TODO: in extremely rare cases, mm_bseq_eof() might not work
 {
-	return r->is_idx? (feof(r->fp.idx) || ftell(r->fp.idx) == r->idx_size) : mm_bseq_eof(r->fp.seq);
+	return r->is_idx? r->idx_off >= (uint64_t)r->idx_size : mm_bseq_eof(r->fp.seq);
 }
 
 #include <ctype.h>

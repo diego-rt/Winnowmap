@@ -42,7 +42,8 @@
 #define MM_I_NO_SEQ       0x2
 #define MM_I_NO_NAME      0x4
 
-#define MM_IDX_MAGIC   "MMI\2"
+#define MM_IDX_MAGIC   "MMI\2" // index of minimap2, or of winnowmap up to 2.03
+#define WM_IDX_MAGIC   "WMI\1" // index of this version, with the down-weighted k-mers
 
 #define MM_MAX_SEG       255
 
@@ -173,10 +174,12 @@ typedef struct {
 
 // index reader
 typedef struct {
-	int is_idx, n_parts;
+	int is_idx, n_parts, idx_n_parts;
 	int64_t idx_size;
 	mm_idxopt_t opt;
 	FILE *fp_out;
+	const char *fn, *fn_out;
+	uint64_t idx_off, out_off; // positions of the next part to read or write
 	union {
 		struct mm_bseq_file_s *seq;
 		FILE *idx;
@@ -237,8 +240,13 @@ mm_idx_reader_t *mm_idx_reader_open(const char *fn, const mm_idxopt_t *opt, cons
  * return an index for part of sequences. It needs to be repeatedly called
  * to traverse the entire index/sequence file.
  *
+ * If the reader was opened with _fn_out_, each part is also written to that file.
+ * The program stops if a saved index was built with other -k, -w, -H or -W.
+ *
  * @param r          index reader
- * @param n_threads  number of threads for constructing index
+ * @param n_threads  number of threads for constructing or loading the index
+ * @param kmer_freq_filename  list of k-mers to down-weight; optional for a saved
+ *                   index, which has its own copy
  *
  * @return an index on success; NULL if reaching the end of the input file
  */
@@ -254,34 +262,16 @@ void mm_idx_reader_close(mm_idx_reader_t *r);
 int mm_idx_reader_eof(const mm_idx_reader_t *r);
 
 /**
- * Check whether the file contains a minimap2 index
+ * Check whether the file contains a winnowmap index
+ *
+ * This function stops the program if the file is an index of minimap2 or of
+ * winnowmap up to 2.03, because these don't have the down-weighted k-mers.
  *
  * @param fn         file name
  *
  * @return the file size if fn is an index file; 0 if fn is not.
  */
 int64_t mm_idx_is_idx(const char *fn);
-
-/**
- * Load a part of an index
- *
- * Given a uni-part index, this function loads the entire index into memory.
- * Given a multi-part index, it loads one part only and places the file pointer
- * at the end of that part.
- *
- * @param fp         pointer to FILE object
- *
- * @return minimap2 index read from fp
- */
-mm_idx_t *mm_idx_load(FILE *fp);
-
-/**
- * Append an index (or one part of a full index) to file
- *
- * @param fp         pointer to FILE object
- * @param mi         minimap2 index
- */
-void mm_idx_dump(FILE *fp, const mm_idx_t *mi);
 
 /**
  * Create an index from strings in memory
